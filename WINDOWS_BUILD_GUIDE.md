@@ -14,34 +14,34 @@
 ### 2. 安装依赖
 打开命令提示符（CMD）或 PowerShell：
 ```cmd
-cd patrol-server-2.4-build-source
+cd patrol-server-2.5-build-source
 pip install -r requirements.txt
 pip install pyinstaller
 ```
 
 ### 3. 编译 EXE
 ```cmd
-pyinstaller --onedir --name patrol-server-2.4 --icon=patrol.ico --add-data "index.html;." --add-data "data\patrol.db;data" server.py
+pyinstaller --onedir --name patrol-server-2.5 --icon=patrol.ico --add-data "index.html;." --add-data "data\patrol.db;data" server.py
 ```
 
 **注意**：`--add-data` 参数中，Windows 使用分号 `;` 分隔源路径和目标路径，Linux/macOS 使用冒号 `:`
 
 ### 4. 验证输出
-编译完成后，检查 `dist/patrol-server-2.4/` 目录：
+编译完成后，检查 `dist/patrol-server-2.5/` 目录：
 ```cmd
-dir dist\patrol-server-2.4
+dir dist\patrol-server-2.5
 ```
 
 应包含：
-- `patrol-server-2.4.exe`（主程序，约 2-3MB）
+- `patrol-server-2.5.exe`（主程序，约 2-3MB）
 - `_internal/` 文件夹（依赖库）
 - `index.html`
 - `data/patrol.db`
 
 ### 5. 测试运行
 ```cmd
-cd dist\patrol-server-2.4
-patrol-server-2.4.exe
+cd dist\patrol-server-2.5
+patrol-server-2.5.exe
 ```
 
 浏览器应自动打开 http://localhost:8000
@@ -62,7 +62,7 @@ A: 新版本已使用 reportlab 库，无需额外安装软件。如仍有问题
 编译成功后，可打包为 zip 文件分发：
 ```cmd
 cd dist
-tar -czf patrol-server-2.4_release_2026-07-04.tar.gz patrol-server-2.4
+tar -czf patrol-server-2.5_release_2026-10-19.tar.gz patrol-server-2.5
 ```
 
-用户解压后运行 `patrol-server-2.4.exe` 即可。
+用户解压后运行 `patrol-server-2.5.exe` 即可。

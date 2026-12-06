@@ -5,6 +5,7 @@
 """
 import json, sqlite3, os, sys, time, random, datetime, threading, hashlib, secrets
 import re
+import pyotp
 
 # 启动日志: 在 import 之前就写入, 捕获任何导入错误
 _STARTUP_LOGS = []
@@ -67,18 +68,23 @@ from urllib.parse import urlparse, parse_qs
 from xls2pdf.converter import xls_to_pdf as xls2pdf_convert
 
 # 应用版本号常量
-APP_VERSION = "2.4"
+APP_VERSION = "2.5"
 
 # Threading HTTPServer for concurrent request handling
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     """多线程 HTTP 服务器"""
     daemon_threads = True
 
-# 动态获取代码修改日期(方案A:自动获取文件修改时间，PyInstaller 打包后无源码文件，使用默认日期)
-try:
-    SERVER_MTIME = datetime.datetime.fromtimestamp(os.path.getmtime(__file__)).strftime('%Y-%m-%d')
-except (FileNotFoundError, OSError, TypeError):
-    SERVER_MTIME = datetime.datetime.now().strftime('%Y-%m-%d')
+# 代码构建时间：PyInstaller 运行时的 __file__ 位于临时解包目录，其时间可能
+# 等于程序启动时间。打包程序必须读取 EXE 自身的修改时间，才能稳定显示构建时间。
+def get_build_time():
+    try:
+        target = sys.executable if getattr(sys, 'frozen', False) else __file__
+        return datetime.datetime.fromtimestamp(os.path.getmtime(target)).strftime('%Y-%m-%d %H:%M:%S')
+    except (FileNotFoundError, OSError, TypeError):
+        return '未知'
+
+BUILD_TIME = get_build_time()
 
 # PyInstaller 路径支持
 def get_resource_path(relative_path):
@@ -364,6 +370,27 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             active INTEGER DEFAULT 1
         );
+
+        -- 巡更动线及其点位顺序。旧数据库若没有这两张表，新增动线会
+        -- 在保存时失败，故必须与基础表一起保证存在。
+        CREATE TABLE IF NOT EXISTS patrol_routes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            description TEXT DEFAULT '',
+            is_active INTEGER DEFAULT 1,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS patrol_route_points (
+            route_id INTEGER NOT NULL,
+            point_id INTEGER NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (route_id, point_id),
+            FOREIGN KEY (route_id) REFERENCES patrol_routes(id) ON DELETE CASCADE,
+            FOREIGN KEY (point_id) REFERENCES patrol_points(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_route_points_order
+            ON patrol_route_points(route_id, sort_order);
         
         -- [SECURITY] Schema 版本控制表
         CREATE TABLE IF NOT EXISTS schema_version (
@@ -491,7 +518,9 @@ def db_get_stats():
     return {
         "total_records": 0,
         "last_date": "-",
-        "update_date": SERVER_MTIME,
+        # update_date 保留给旧前端兼容；新前端使用语义明确的 build_time。
+        "update_date": BUILD_TIME,
+        "build_time": BUILD_TIME,
         "source_stats": {}
     }
 
@@ -850,6 +879,8 @@ def process_all_rounds(records, points, date_str, route_name="线路一", random
             # 有数据的轮次 (或生成模式):使用原路线
             processed = process_round(round_records, round_num, points, date_str, route_name=route_name, default_device=default_device)
         all_processed.extend(processed)
+    # 在完成标准补点后，再追加少量 extra 记录以模拟每日巡更量波动。
+    # append_extra_records 会继承点位的已有时间，避免 extra 早于该点位的标准打点。
     all_processed = append_extra_records(all_processed, points, date_str, route_name=route_name)
     final_records = apply_global_limit(all_processed, points)
     # [FIX 2026-06-22] 排序方式：轮次 → 时间正序
@@ -1053,7 +1084,7 @@ def supplement_round_direct(round_records, round_num, points, date_str, route_na
         round_records = supplement_round_logic(round_records, round_num, points, date_str, missing, route_name=route_name, default_device=default_device)
     return round_records
 
-def supplement_round_logic(round_records, round_num, points, date_str, missing, route_name="线路一", default_device=""):
+def _supplement_round_logic_legacy(round_records, round_num, points, date_str, missing, route_name="线路一", default_device=""):
     """
     补充算法核心逻辑 - 标签层级优先 (L1→L2 循环填充)
 
@@ -1920,6 +1951,283 @@ def supplement_round_logic(round_records, round_num, points, date_str, missing, 
     return result_records
 
 
+def supplement_round_logic(round_records, round_num, points, date_str, missing, route_name="线路一", default_device=""):
+    """按点位标签的物理邻接关系补齐一轮记录。
+
+    ``label_l1 + label_l1_order`` 定义一个独立区域；该区域内的
+    ``label_l2_order`` 是线性相邻次序。补点只会沿同一区域相邻的 L2
+    序号展开，绝不会把不同 L1 的点位误认为相邻点。
+
+    上传记录始终是不可移动的时间锚点。某个锚点间隙不足以容纳按邻接
+    关系所需的移动时间时，补点会延后到该轮末尾，而不是压缩成不现实的
+    几秒钟并插入两个锚点之间。
+    """
+    point_names = []
+    for point in points:
+        clean = ''.join(str(point).split())
+        if clean and clean not in point_names:
+            point_names.append(clean)
+
+    if not point_names:
+        return round_records
+
+    # 读取全部启用点位，再用无空白名称建立映射，避免 Excel 中的空格写法
+    # 影响标签匹配。
+    point_labels = {}
+    try:
+        db = get_db()
+        rows = db.execute("""
+            SELECT name, label_l1, label_l1_order, label_l2, label_l2_order
+            FROM patrol_points WHERE is_active = 1
+        """).fetchall()
+        db.close()
+        for row in rows:
+            point_labels[''.join(row['name'].split())] = {
+                'l1_name': row['label_l1'] or '',
+                'l1_order': row['label_l1_order'] or 0,
+                'l2_name': row['label_l2'] or '',
+                'l2_order': row['label_l2_order'] or 0,
+            }
+    except Exception as exc:
+        print(f"[WARN] supplement_round_logic: 读取点位标签失败: {exc}")
+
+    # 未配置标签的点位互不视为相邻，防止它们被错误地串成一条路径。
+    def point_meta(point_name):
+        label = point_labels.get(point_name, {})
+        if label.get('l1_name') and label.get('l1_order') and label.get('l2_order'):
+            return (
+                (label['l1_name'], label['l1_order']),
+                label['l2_order'],
+                label.get('l2_name', ''),
+            )
+        return (("__unlabelled__", point_name), 0, point_name)
+
+    metadata = {point: point_meta(point) for point in point_names}
+
+    # 同点第二次打点可在原地完成；同一 L1 内则每跨越一个 L2 序号至少
+    # 需要 30 秒。不同 L1 没有距离模型，补点只会将它们拆成独立片段。
+    def gap_range(previous_point, current_point):
+        if not previous_point:
+            return (30, 90)
+        if previous_point == current_point:
+            return (10, 30)
+        previous_meta = metadata.get(previous_point, point_meta(previous_point))
+        current_meta = metadata.get(current_point, point_meta(current_point))
+        if previous_meta[0] == current_meta[0] and not previous_meta[0][0].startswith('__'):
+            steps = max(1, abs(previous_meta[1] - current_meta[1]))
+            return (30 * steps, 55 * steps)
+        # 不同 L1 是独立的物理集合。进入一个整组缺失的 L1 前，必须留出
+        # 明显的跨区域移动时间，不能沿用 L2 相邻点的短间隔。
+        return (100, 150)
+
+    def make_supplement(point_name):
+        return {
+            'seq': 0,
+            'point': point_name,
+            'time': None,
+            'device': default_device,
+            'event': '合格',
+            'inspector': '',
+            'route': route_name,
+            'round': round_num,
+            'source': 'supplemented',
+            '_generated_now': True,
+        }
+
+    original_records = sorted(round_records, key=lambda record: record.get('time', ''))
+    point_counts = {}
+    for record in original_records:
+        point_name = ''.join(str(record.get('point', '')).split())
+        record['point'] = point_name
+        if point_name in metadata:
+            point_counts[point_name] = point_counts.get(point_name, 0) + 1
+
+    needed = {
+        point: max(0, TAPS_PER_POINT - point_counts.get(point, 0))
+        for point in point_names
+    }
+    if not any(needed.values()):
+        return original_records
+
+    start_hour, end_hour = ROUND_TIME_RANGES.get(round_num, (0, 3))
+    day = datetime.datetime.strptime(date_str, '%Y-%m-%d')
+    round_start = day.replace(hour=start_hour, minute=5, second=0)
+    round_end = day.replace(hour=23, minute=59, second=59) if end_hour == 24 else day.replace(hour=end_hour, minute=0, second=0)
+
+    # 整轮缺失时，调用方已根据正常路线传入 points；按该顺序生成即可，
+    # 不再在这里二次随机选路线。
+    if not original_records:
+        generated = []
+        cursor = round_start + datetime.timedelta(seconds=random.randint(30, 120))
+        previous_point = None
+        for point_name in point_names:
+            for _ in range(needed[point_name]):
+                lower, upper = gap_range(previous_point, point_name)
+                cursor += datetime.timedelta(seconds=random.randint(lower, upper))
+                record = make_supplement(point_name)
+                record['time'] = cursor.strftime('%Y-%m-%d %H:%M:%S')
+                record.pop('_generated_now', None)
+                generated.append(record)
+                previous_point = point_name
+        return generated
+
+    # 每个缺失点附着到同一 L1 中 L2 序号最近的已有/已计划点位。序号小的
+    # 插在锚点前，序号大的插在锚点后，从而形成 A→B→C 而不是 A→D。
+    before = {index: [] for index in range(len(original_records))}
+    after = {index: [] for index in range(len(original_records))}
+    known = []  # (point_name, original-record index)
+    for index, record in enumerate(original_records):
+        point_name = record.get('point', '')
+        if point_name in metadata:
+            known.append((point_name, index))
+
+    pending = {point for point, count in needed.items() if count}
+    tail_points = []
+    while pending:
+        best = None
+        for point_name in pending:
+            group, l2_order, _ = metadata[point_name]
+            candidates = [
+                (abs(l2_order - metadata[anchor][1]), anchor_index, anchor)
+                for anchor, anchor_index in known
+                if metadata.get(anchor, point_meta(anchor))[0] == group
+                and not group[0].startswith('__')
+            ]
+            if not candidates:
+                continue
+            distance, anchor_index, anchor = min(candidates, key=lambda item: (item[0], item[1], item[2]))
+            candidate = (distance, anchor_index, point_name, anchor)
+            if best is None or candidate < best:
+                best = candidate
+
+        if best is None:
+            tail_points.extend(sorted(pending, key=lambda point: (metadata[point][0], metadata[point][1], metadata[point][2], point)))
+            break
+
+        _, anchor_index, point_name, anchor = best
+        anchor_l2 = metadata[anchor][1]
+        target = before[anchor_index] if metadata[point_name][1] < anchor_l2 else after[anchor_index]
+        target.extend(make_supplement(point_name) for _ in range(needed[point_name]))
+        known.append((point_name, anchor_index))
+        pending.remove(point_name)
+
+    # 同一个插槽内保持 L1/L2 的物理顺序。这样多次迭代附着后，仍能形成
+    # 连续的相邻点位片段。
+    sort_supplements = lambda record: (
+        metadata.get(record['point'], point_meta(record['point']))[0],
+        metadata.get(record['point'], point_meta(record['point']))[1],
+        metadata.get(record['point'], point_meta(record['point']))[2],
+        record['point'],
+    )
+    merged = []
+    for index, record in enumerate(original_records):
+        merged.extend(sorted(before[index], key=sort_supplements))
+        merged.append(record)
+        merged.extend(sorted(after[index], key=sort_supplements))
+
+    # 尝试将连续补点片段放入相邻原始锚点的时间窗口。窗口不足时整段延后，
+    # 绝不把 200 米的跨点移动压缩为几秒。
+    result = []
+    deferred = []
+    cursor_time = round_start + datetime.timedelta(seconds=random.randint(30, 120))
+    cursor_point = None
+    index = 0
+    while index < len(merged):
+        record = merged[index]
+        if not record.get('_generated_now'):
+            result.append(record)
+            cursor_time = datetime.datetime.strptime(record['time'], '%Y-%m-%d %H:%M:%S')
+            cursor_point = record.get('point', '')
+            index += 1
+            continue
+
+        segment = []
+        while index < len(merged) and merged[index].get('_generated_now'):
+            segment.append(merged[index])
+            index += 1
+
+        next_anchor = merged[index] if index < len(merged) else None
+        next_time = None
+        next_point = None
+        if next_anchor:
+            next_time = datetime.datetime.strptime(next_anchor['time'], '%Y-%m-%d %H:%M:%S')
+            next_point = next_anchor.get('point', '')
+
+        min_duration = 0
+        previous_point = cursor_point
+        for supplement in segment:
+            lower, _ = gap_range(previous_point, supplement['point'])
+            min_duration += lower
+            previous_point = supplement['point']
+        if next_point:
+            lower, _ = gap_range(previous_point, next_point)
+            min_duration += lower
+
+        if next_time and cursor_time + datetime.timedelta(seconds=min_duration) >= next_time:
+            deferred.extend(segment)
+            continue
+
+        previous_point = cursor_point
+        for segment_index, supplement in enumerate(segment):
+            lower, upper = gap_range(previous_point, supplement['point'])
+            remaining_minimum = 0
+            following_point = supplement['point']
+            for later in segment[segment_index + 1:]:
+                later_lower, _ = gap_range(following_point, later['point'])
+                remaining_minimum += later_lower
+                following_point = later['point']
+            if next_point:
+                later_lower, _ = gap_range(following_point, next_point)
+                remaining_minimum += later_lower
+            if next_time:
+                available = int((next_time - cursor_time).total_seconds()) - remaining_minimum
+                upper = min(upper, available)
+            gap = random.randint(lower, max(lower, upper))
+            cursor_time += datetime.timedelta(seconds=gap)
+            supplement['time'] = cursor_time.strftime('%Y-%m-%d %H:%M:%S')
+            supplement.pop('_generated_now', None)
+            result.append(supplement)
+            previous_point = supplement['point']
+            cursor_point = previous_point
+
+    if deferred:
+        # 时间窗口不足的补点，仍属于已有 L1；在所有原始锚点后按该 L1 的
+        # L2 顺序完成，避免与整组缺失的 L1 混排。
+        deferred.sort(key=sort_supplements)
+        for supplement in deferred:
+            lower, upper = gap_range(cursor_point, supplement['point'])
+            cursor_time += datetime.timedelta(seconds=random.randint(lower, upper))
+            supplement['time'] = cursor_time.strftime('%Y-%m-%d %H:%M:%S')
+            supplement.pop('_generated_now', None)
+            result.append(supplement)
+            cursor_point = supplement['point']
+
+    if tail_points:
+        # 整个 L1 没有任何原始打点时，将它视作独立巡更片段。先完成所有
+        # 已出现 L1 的补点，再按 L1/L2 生成缺失组；跨 L1 的 gap_range
+        # 固定为 100~150 秒，保证缺失组首点与上一未缺失组末点有合理间隔。
+        missing_l1_records = []
+        for point_name in tail_points:
+            missing_l1_records.extend(make_supplement(point_name) for _ in range(needed[point_name]))
+        missing_l1_records.sort(key=sort_supplements)
+        for supplement in missing_l1_records:
+            lower, upper = gap_range(cursor_point, supplement['point'])
+            cursor_time += datetime.timedelta(seconds=random.randint(lower, upper))
+            supplement['time'] = cursor_time.strftime('%Y-%m-%d %H:%M:%S')
+            supplement.pop('_generated_now', None)
+            result.append(supplement)
+            cursor_point = supplement['point']
+        print(f"[INFO] 第{round_num}轮: {len(tail_points)}个整组缺失点位按独立L1片段补充")
+
+    if deferred or tail_points:
+        if cursor_time > round_end:
+            print(f"[WARN] 第{round_num}轮补点超过轮次结束时间: {cursor_time.strftime('%H:%M:%S')}")
+
+    result.sort(key=lambda record: record.get('time', ''))
+    print(f"[DEBUG] 第{round_num}轮: 标签邻接补点完成, 原{len(original_records)}条, 补{len(result) - len(original_records)}条")
+    return result
+
+
 def append_extra_records(records, points, date_str, route_name="线路一"):
     """末尾填充算法:随机 5~25 条均分到各轮,插入到每轮已有数据的时间缝隙中 (严格介于上下两条之间)
 
@@ -2191,6 +2499,37 @@ def parse_uploaded_xls(file_bytes):
     return records
 
 
+def parse_point_import_xls(file_bytes):
+    """按点位导入模板读取 D10 起的地点名称。"""
+    import xlrd
+
+    workbook = xlrd.open_workbook(file_contents=file_bytes)
+    worksheet = workbook.sheet_by_index(0)
+    if worksheet.ncols < 4 or worksheet.nrows < 10:
+        raise ValueError("模板格式不正确：请使用包含 D9“地点名称”的点位 XLS 文件")
+
+    header = str(worksheet.cell_value(8, 3)).strip()
+    if header != "地点名称":
+        raise ValueError("模板格式不正确：D9 必须为“地点名称”")
+
+    point_names = []
+    seen_names = set()
+    duplicate_count = 0
+    for row in range(9, worksheet.nrows):
+        name = str(worksheet.cell_value(row, 3)).strip()
+        if not name:
+            continue
+        if name in seen_names:
+            duplicate_count += 1
+            continue
+        seen_names.add(name)
+        point_names.append(name)
+
+    if not point_names:
+        raise ValueError("D10 起未读取到有效的点位名称")
+    return point_names, duplicate_count
+
+
 
 
 class PatrolHandler(BaseHTTPRequestHandler):
@@ -2303,6 +2642,79 @@ class PatrolHandler(BaseHTTPRequestHandler):
         except Exception as e:
             print(f"[UPLOAD] 上传错误:{e}", flush=True)
             self._send_json({"error": f"文件解析失败:{str(e)}"})
+
+    def _handle_point_import(self):
+        """处理点位 XLS 导入，并以事务方式写入未存在的点位。"""
+        from auth import check_admin_op_password
+
+        try:
+            content_type = self.headers.get('Content-Type', '')
+            content_len = int(self.headers.get('Content-Length', 0))
+            if 'boundary=' not in content_type:
+                self._send_json({"error": "请求格式错误:缺少 boundary 参数"}, 400)
+                return
+
+            boundary = content_type.split('boundary=', 1)[1].strip().strip('"').encode()
+            raw = self.rfile.read(content_len)
+            fields = {}
+            file_bytes = None
+            for part in raw.split(b'--' + boundary):
+                if b'Content-Disposition' not in part:
+                    continue
+                header_end = part.find(b'\r\n\r\n')
+                if header_end < 0:
+                    continue
+                headers = part[:header_end].decode('utf-8', errors='replace')
+                value = part[header_end + 4:]
+                if value.endswith(b'\r\n'):
+                    value = value[:-2]
+                name_match = re.search(r'name="([^"]+)"', headers)
+                if not name_match:
+                    continue
+                field_name = name_match.group(1)
+                if 'filename=' in headers:
+                    file_bytes = value
+                else:
+                    fields[field_name] = value.decode('utf-8', errors='replace')
+
+            if not file_bytes:
+                self._send_json({"error": "请选择 XLS 文件"}, 400)
+                return
+            if not check_admin_op_password(fields.get("pwd", "")):
+                self._send_json({"error": "密码错误"}, 403)
+                return
+
+            point_names, duplicate_count = parse_point_import_xls(file_bytes)
+            db = get_db()
+            try:
+                db.execute("BEGIN")
+                rows = db.execute("SELECT name FROM patrol_points").fetchall()
+                existing_names = {row[0].strip() for row in rows}
+                new_names = [name for name in point_names if name not in existing_names]
+                existing_count = len(point_names) - len(new_names)
+                max_order = db.execute("SELECT MAX(sort_order) FROM patrol_points").fetchone()[0] or 0
+                db.executemany(
+                    "INSERT INTO patrol_points (name, sort_order) VALUES (?, ?)",
+                    [(name, max_order + index) for index, name in enumerate(new_names, start=1)],
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+
+            self._send_json({
+                "ok": True,
+                "imported": len(new_names),
+                "skipped_existing": existing_count,
+                "skipped_duplicates": duplicate_count,
+            })
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, 400)
+        except Exception as exc:
+            print(f"[POINT IMPORT] 导入失败: {exc}", flush=True)
+            self._send_json({"error": f"点位导入失败:{exc}"}, 500)
 
 
     def _serve_static_file(self, filename, content_type):
@@ -2497,6 +2909,13 @@ class PatrolHandler(BaseHTTPRequestHandler):
             self._handle_upload()
             return
 
+        if parsed.path == "/api/points/import":
+            if not self._check_auth():
+                self._send_json({"error": "请先登录"}, 401)
+                return
+            self._handle_point_import()
+            return
+
         try:
             content_len = int(self.headers.get('Content-Length', 0))
             raw_body = self.rfile.read(content_len) if content_len > 0 else b''
@@ -2637,10 +3056,23 @@ class PatrolHandler(BaseHTTPRequestHandler):
             except Exception:
                 self._send_json({"error": "重置密钥验证失败"}, 500)
                 return
-            # 验证通过，更新密码
+            # 验证通过，更新密码。新建数据库在首次设置密码前可能没有
+            # auth_users 记录；此时不能只 UPDATE（SQLite 会静默更新 0 行），
+            # 否则接口会错误地返回“重置成功”但仍无法登录。
             new_hash = bcrypt.hashpw(new_password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
             db = get_db()
-            db.execute("UPDATE auth_users SET password_hash = ? WHERE role = 'admin' AND active = 1", (new_hash,))
+            updated = db.execute(
+                "UPDATE auth_users SET password_hash = ?, admin_password_hash = ? "
+                "WHERE role = 'admin' AND active = 1",
+                (new_hash, new_hash),
+            ).rowcount
+            if updated == 0:
+                db.execute(
+                    "INSERT INTO auth_users "
+                    "(password_hash, admin_password_hash, role, hmac_key, active) "
+                    "VALUES (?, ?, 'admin', ?, 1)",
+                    (new_hash, new_hash, secrets.token_urlsafe(32)),
+                )
             db.commit()
             db.close()
             # HIGH-003 修复：添加审计日志
@@ -3653,7 +4085,6 @@ def activate_device(otp_code):
     Returns:
         dict: {success: bool, activated_at: str, fingerprint: str, error: str (optional)}
     """
-    import pyotp
     from auth import get_system_config, get_device_fingerprint
     
     # 从数据库读取 2FA 密钥（init_security_db 已初始化）
